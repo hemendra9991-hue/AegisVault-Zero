@@ -1,0 +1,1863 @@
+================================================================================
+AEGISVAULT ZERO — COMPLETE SOURCE CODE BUNDLE
+================================================================================
+
+--------------------------------------------------------------------------------
+1. ROOT WORKSPACE CONFIGURATION (package.json)
+--------------------------------------------------------------------------------
+{
+  "name": "aegisvault-zero-workspace",
+  "version": "2.0.0",
+  "private": true,
+  "description": "AegisVault Zero - Client-Side AES-256-GCM Encrypted Cloud Storage",
+  "scripts": {
+    "install:all": "cd backend && npm install",
+    "start": "cd backend && npm start",
+    "dev": "cd backend && npm run dev"
+  }
+}
+
+--------------------------------------------------------------------------------
+2. BACKEND DEPENDENCIES (backend/package.json)
+--------------------------------------------------------------------------------
+{
+  "name": "aegisvault-zero-encrypted-cloud-storage",
+  "version": "2.0.0",
+  "description": "Zero-knowledge client-side AES-256-GCM encrypted cloud storage (AegisVault Zero)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "nodemon server.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "multer": "^1.4.5-lts.1",
+    "uuid": "^9.0.1"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.0"
+  }
+}
+
+--------------------------------------------------------------------------------
+3. EXPRESS ZERO-KNOWLEDGE BLOB SERVER (backend/server.js)
+--------------------------------------------------------------------------------
+const express = require('express');
+const cors = require('cors');
+const multer = require('multer');
+const { v4: uuidv4 } = require('uuid');
+const fs = require('fs');
+const path = require('path');
+
+const app = express();
+const PORT = process.env.PORT || 5000;
+
+// Middleware
+app.use(cors());
+app.use(express.json());
+
+// Serve frontend static files directly on root so http://localhost:5000 works out of the box
+const frontendDir = path.join(__dirname, '../frontend');
+app.use(express.static(frontendDir));
+
+// Setup multer for encrypted file blobs
+const uploadDir = path.join(__dirname, '../public/uploads');
+if (!fs.existsSync(uploadDir)) {
+  fs.mkdirSync(uploadDir, { recursive: true });
+}
+
+const storage = multer.diskStorage({
+  destination: (req, file, cb) => {
+    cb(null, uploadDir);
+  },
+  filename: (req, file, cb) => {
+    const uniqueName = `${uuidv4()}.enc`;
+    cb(null, uniqueName);
+  }
+});
+
+const upload = multer({
+  storage,
+  limits: { fileSize: 100 * 1024 * 1024 } // 100MB limit
+});
+
+// Persistent metadata file alongside in-memory Map so restarts preserve vault index
+const metadataFile = path.join(uploadDir, 'vault-metadata.json');
+const fileMetadata = new Map();
+
+function loadPersistedMetadata() {
+  try {
+    if (fs.existsSync(metadataFile)) {
+      const raw = JSON.parse(fs.readFileSync(metadataFile, 'utf-8'));
+      for (const item of raw) {
+        if (fs.existsSync(path.join(uploadDir, item.storedName))) {
+          fileMetadata.set(item.id, item);
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('Could not load persisted metadata:', err.message);
+  }
+}
+
+function savePersistedMetadata() {
+  try {
+    fs.writeFileSync(
+      metadataFile,
+      JSON.stringify(Array.from(fileMetadata.values()), null, 2),
+      'utf-8'
+    );
+  } catch (err) {
+    console.warn('Could not persist metadata:', err.message);
+  }
+}
+
+loadPersistedMetadata();
+
+// Health check
+app.get('/api/health', (req, res) => {
+  res.json({
+    status: 'OK',
+    service: 'AegisVault Zero Backend',
+    cipher: 'AES-256-GCM + PBKDF2-SHA256',
+    timestamp: new Date().toISOString()
+  });
+});
+
+// Upload encrypted file blob ([16B Salt][12B IV][Ciphertext + 16B GCM Tag])
+app.post('/api/upload', upload.single('file'), (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ error: 'No encrypted blob provided' });
+    }
+
+    const fileId = uuidv4();
+    const metadata = {
+      id: fileId,
+      originalName: req.body.fileName || req.file.originalname.replace(/\.enc$/, ''),
+      storedName: req.file.filename,
+      size: req.file.size,
+      uploadedAt: new Date().toISOString(),
+      mimeType: req.body.mimeType || 'application/octet-stream'
+    };
+
+    fileMetadata.set(fileId, metadata);
+    savePersistedMetadata();
+
+    res.json({
+      success: true,
+      fileId,
+      metadata,
+      message: 'Encrypted blob stored successfully (Zero-Knowledge)'
+    });
+  } catch (error) {
+    res.status(500).json({ error: 'Upload failed', details: error.message });
+  }
+});
+
+// Download encrypted file blob
+app.get('/api/download/:fileId', (req, res) => {
+  try {
+    const { fileId } = req.params;
+    const metadata = fileMetadata.get(fileId);
+
+    if (!metadata) {
+      return res.status(404).json({ error: 'Encrypted file not found' });
+    }
+
+    const filePath = path.join(uploadDir, metadata.storedName);
+    if (!fs.existsSync(filePath)) {
+      return res.status(404).json({ error: 'Encrypted blob missing from storage' });
+    }
+
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.download(filePath, `${metadata.originalName}.enc`);
+  } catch (error) {
+    res.status(500).json({ error: 'Download failed', details: error.message });
+  }
+});
+
+// Get single file metadata
+app.get('/api/files/:fileId', (req, res) => {
+  try {
+    const { fileId } = req.params;
+    const metadata = fileMetadata.get(fileId);
+
+    if (!metadata) {
+      return res.status(404).json({ error: 'File metadata not found' });
+    }
+
+    res.json(metadata);
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to retrieve metadata', details: error.message });
+  }
+});
+
+// List all encrypted files
+app.get('/api/files', (req, res) => {
+  try {
+    const files = Array.from(fileMetadata.values()).sort(
+      (a, b) => new Date(b.uploadedAt) - new Date(a.uploadedAt)
+    );
+    res.json({ files });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to list files', details: error.message });
+  }
+});
+
+// Delete encrypted file
+app.delete('/api/files/:fileId', (req, res) => {
+  try {
+    const { fileId } = req.params;
+    const metadata = fileMetadata.get(fileId);
+
+    if (!metadata) {
+      return res.status(404).json({ error: 'File not found' });
+    }
+
+    const filePath = path.join(uploadDir, metadata.storedName);
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
+
+    fileMetadata.delete(fileId);
+    savePersistedMetadata();
+
+    res.json({ success: true, message: 'Encrypted file purged from server' });
+  } catch (error) {
+    res.status(500).json({ error: 'Delete failed', details: error.message });
+  }
+});
+
+// Error handler
+app.use((err, req, res, next) => {
+  console.error(err);
+  res.status(500).json({ error: 'Internal server error', details: err.message });
+});
+
+app.listen(PORT, () => {
+  console.log(`AegisVault Zero Server running on http://localhost:${PORT}`);
+  console.log(`Frontend UI available at http://localhost:${PORT}`);
+  console.log(`Encrypted storage path: ${uploadDir}`);
+});
+
+module.exports = app;
+
+--------------------------------------------------------------------------------
+4. FRONTEND ZERO-KNOWLEDGE CLIENT (frontend/index.html)
+--------------------------------------------------------------------------------
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AegisVault Zero — Client-Side Encrypted Cloud Storage</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    fontFamily: {
+                        sans: ['Inter', 'system-ui', 'sans-serif'],
+                        display: ['Space Grotesk', 'system-ui', 'sans-serif'],
+                        mono: ['JetBrains Mono', 'monospace'],
+                    },
+                    colors: {
+                        void: '#07090E',
+                        obsidian: '#0D111A',
+                        slatepanel: '#121826',
+                        cyanpulse: '#00F0FF',
+                        emeraldvault: '#10B981',
+                        amberalert: '#F59E0B',
+                        crimsonlock: '#EF4444',
+                        violetiv: '#A855F7',
+                    },
+                    boxShadow: {
+                        'cyan-glow': '0 0 24px rgba(0, 240, 255, 0.22)',
+                        'emerald-glow': '0 0 20px rgba(16, 185, 129, 0.2)',
+                        'panel': '0 16px 48px rgba(0, 0, 0, 0.55)',
+                    }
+                }
+            }
+        };
+    </script>
+    <style>
+        body {
+            background-color: #07090E;
+            color: #F8FAFC;
+            font-family: 'Inter', sans-serif;
+            overflow-x: hidden;
+        }
+        .vault-grid-bg {
+            background-image:
+                radial-gradient(circle at 18% 12%, rgba(0, 240, 255, 0.08), transparent 38%),
+                radial-gradient(circle at 85% 88%, rgba(16, 185, 129, 0.07), transparent 40%),
+                linear-gradient(to right, rgba(255, 255, 255, 0.025) 1px, transparent 1px),
+                linear-gradient(to bottom, rgba(255, 255, 255, 0.025) 1px, transparent 1px);
+            background-size: 100% 100%, 100% 100%, 36px 36px, 36px 36px;
+        }
+        .glass-panel {
+            background: rgba(13, 17, 26, 0.82);
+            backdrop-filter: blur(18px);
+            -webkit-backdrop-filter: blur(18px);
+            border: 1px solid rgba(255, 255, 255, 0.08);
+        }
+        .glass-panel-bright {
+            background: rgba(18, 24, 38, 0.9);
+            backdrop-filter: blur(20px);
+            border: 1px solid rgba(0, 240, 255, 0.22);
+        }
+        ::-webkit-scrollbar {
+            width: 6px;
+            height: 6px;
+        }
+        ::-webkit-scrollbar-track {
+            background: #07090E;
+        }
+        ::-webkit-scrollbar-thumb {
+            background: #1E293B;
+            border-radius: 9999px;
+        }
+        ::-webkit-scrollbar-thumb:hover {
+            background: #334155;
+        }
+        @keyframes pulseRing {
+            0% { transform: scale(0.95); opacity: 0.7; }
+            50% { transform: scale(1.05); opacity: 0.25; }
+            100% { transform: scale(0.95); opacity: 0.7; }
+        }
+        .animate-pulse-ring {
+            animation: pulseRing 3s ease-in-out infinite;
+        }
+        @keyframes scanline {
+            0% { transform: translateY(-100%); }
+            100% { transform: translateY(400%); }
+        }
+        .scanline-bar {
+            animation: scanline 2.6s linear infinite;
+        }
+    </style>
+</head>
+<body class="vault-grid-bg min-h-screen antialiased selection:bg-cyanpulse/25 selection:text-cyanpulse">
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef, useMemo } = React;
+
+        // =========================================================================
+        // 1. CRYPTOGRAPHIC ENGINE (100% Compatible with Project Binary Layout)
+        // Layout: [16-byte Salt][12-byte IV][Ciphertext + 16-byte GCM Auth Tag]
+        // =========================================================================
+        const cryptoAPI = window.crypto;
+
+        async function deriveAESKey(password, salt) {
+            const enc = new TextEncoder();
+            const keyMaterial = await cryptoAPI.subtle.importKey(
+                'raw',
+                enc.encode(password),
+                { name: 'PBKDF2' },
+                false,
+                ['deriveKey']
+            );
+
+            return await cryptoAPI.subtle.deriveKey(
+                {
+                    name: 'PBKDF2',
+                    salt: salt,
+                    iterations: 100000,
+                    hash: 'SHA-256',
+                },
+                keyMaterial,
+                { name: 'AES-GCM', length: 256 },
+                false,
+                ['encrypt', 'decrypt']
+            );
+        }
+
+        async function encryptBufferClientSide(arrayBuffer, password) {
+            const t0 = performance.now();
+            const salt = cryptoAPI.getRandomValues(new Uint8Array(16));
+            const iv = cryptoAPI.getRandomValues(new Uint8Array(12));
+            const key = await deriveAESKey(password, salt);
+
+            const encryptedBuf = await cryptoAPI.subtle.encrypt(
+                { name: 'AES-GCM', iv: iv },
+                key,
+                arrayBuffer
+            );
+
+            const encryptedBytes = new Uint8Array(encryptedBuf);
+            const packed = new Uint8Array(16 + 12 + encryptedBytes.length);
+            packed.set(salt, 0);
+            packed.set(iv, 16);
+            packed.set(encryptedBytes, 28);
+
+            const durationMs = Math.max(1, Math.round(performance.now() - t0));
+            return {
+                packed,
+                salt,
+                iv,
+                ciphertextWithTag: encryptedBytes,
+                durationMs,
+            };
+        }
+
+        async function decryptBufferClientSide(packedUint8, password) {
+            if (!packedUint8 || packedUint8.byteLength < 44) {
+                throw new Error('Malformed encrypted payload (< 44 bytes header + tag)');
+            }
+            const t0 = performance.now();
+            const salt = packedUint8.slice(0, 16);
+            const iv = packedUint8.slice(16, 28);
+            const ciphertextAndTag = packedUint8.slice(28);
+
+            const key = await deriveAESKey(password, salt);
+            try {
+                const decryptedBuf = await cryptoAPI.subtle.decrypt(
+                    { name: 'AES-GCM', iv: iv },
+                    key,
+                    ciphertextAndTag
+                );
+                const durationMs = Math.max(1, Math.round(performance.now() - t0));
+                return {
+                    decryptedBytes: new Uint8Array(decryptedBuf),
+                    durationMs,
+                };
+            } catch (err) {
+                throw new Error('AES-GCM Authentication Failed: Wrong master password or tampered ciphertext.');
+            }
+        }
+
+        // =========================================================================
+        // 2. DUAL-MODE STORAGE ADAPTER (Express Backend + IndexedDB Local Vault)
+        // =========================================================================
+        const IDB_NAME = 'AegisVaultZeroDB';
+        const IDB_STORE = 'encrypted_blobs';
+
+        function openVaultIDB() {
+            return new Promise((resolve, reject) => {
+                const req = indexedDB.open(IDB_NAME, 1);
+                req.onupgradeneeded = () => {
+                    const db = req.result;
+                    if (!db.objectStoreNames.contains(IDB_STORE)) {
+                        db.createObjectStore(IDB_STORE, { keyPath: 'id' });
+                    }
+                };
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+            });
+        }
+
+        async function idbGetAll() {
+            const db = await openVaultIDB();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(IDB_STORE, 'readonly');
+                const store = tx.objectStore(IDB_STORE);
+                const req = store.getAll();
+                req.onsuccess = () => resolve(req.result || []);
+                req.onerror = () => reject(req.error);
+            });
+        }
+
+        async function idbGetById(id) {
+            const db = await openVaultIDB();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(IDB_STORE, 'readonly');
+                const store = tx.objectStore(IDB_STORE);
+                const req = store.get(id);
+                req.onsuccess = () => resolve(req.result || null);
+                req.onerror = () => reject(req.error);
+            });
+        }
+
+        async function idbPut(record) {
+            const db = await openVaultIDB();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(IDB_STORE, 'readwrite');
+                const store = tx.objectStore(IDB_STORE);
+                const req = store.put(record);
+                req.onsuccess = () => resolve(record);
+                req.onerror = () => reject(req.error);
+            });
+        }
+
+        async function idbDelete(id) {
+            const db = await openVaultIDB();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(IDB_STORE, 'readwrite');
+                const store = tx.objectStore(IDB_STORE);
+                const req = store.delete(id);
+                req.onsuccess = () => resolve(true);
+                req.onerror = () => reject(req.error);
+            });
+        }
+
+        function generateUUID() {
+            if (cryptoAPI.randomUUID) return cryptoAPI.randomUUID();
+            return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+                const r = (Math.random() * 16) | 0;
+                const v = c === 'x' ? r : (r & 0x3) | 0x8;
+                return v.toString(16);
+            });
+        }
+
+        // =========================================================================
+        // 3. HELPERS (Formatting, Password Entropy, Hex/Base64 Inspection)
+        // =========================================================================
+        function formatBytes(bytes) {
+            if (!bytes && bytes !== 0) return '0 B';
+            if (bytes < 1024) return `${bytes} B`;
+            if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(2)} KB`;
+            return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+        }
+
+        function evaluatePasswordEntropy(pwd) {
+            if (!pwd) return { bits: 0, label: 'Empty', score: 0, color: 'bg-slate-700', textColor: 'text-slate-400' };
+            let charset = 0;
+            if (/[a-z]/.test(pwd)) charset += 26;
+            if (/[A-Z]/.test(pwd)) charset += 26;
+            if (/[0-9]/.test(pwd)) charset += 10;
+            if (/[^a-zA-Z0-9]/.test(pwd)) charset += 32;
+            const bits = Math.round(pwd.length * Math.log2(Math.max(charset, 1)));
+            if (pwd.length < 6 || bits < 36) {
+                return { bits, label: 'Weak (< 6 chars / Low Entropy)', score: 1, color: 'bg-crimsonlock', textColor: 'text-crimsonlock' };
+            }
+            if (bits < 60) {
+                return { bits, label: 'Moderate', score: 2, color: 'bg-amberalert', textColor: 'text-amberalert' };
+            }
+            if (bits < 85) {
+                return { bits, label: 'Strong (256-bit PBKDF2 Hardened)', score: 3, color: 'bg-cyanpulse', textColor: 'text-cyanpulse' };
+            }
+            return { bits, label: 'Vault-Grade Cryptographic Entropy', score: 4, color: 'bg-emeraldvault', textColor: 'text-emeraldvault' };
+        }
+
+        function bytesToHexArray(uint8, maxBytes = 96) {
+            const slice = uint8.slice(0, maxBytes);
+            return Array.from(slice).map((b) => b.toString(16).padStart(2, '0').toUpperCase());
+        }
+
+        function bytesToBase64Snippet(uint8, maxBytes = 120) {
+            const slice = uint8.slice(0, maxBytes);
+            let binary = '';
+            for (let i = 0; i < slice.length; i++) binary += String.fromCharCode(slice[i]);
+            return btoa(binary);
+        }
+
+        function getFileCategory(mimeType, name) {
+            const ext = (name.split('.').pop() || '').toLowerCase();
+            if (mimeType?.startsWith('image/') || ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg'].includes(ext)) return 'image';
+            if (mimeType === 'application/pdf' || ext === 'pdf') return 'pdf';
+            if (
+                mimeType?.startsWith('text/') ||
+                ['json', 'md', 'txt', 'js', 'ts', 'py', 'c', 'cpp', 'html', 'css', 'csv', 'xml', 'log', 'sh'].includes(ext)
+            ) return 'text';
+            return 'binary';
+        }
+
+        // =========================================================================
+        // 4. SVG ICONS (Zero external dependency breakage)
+        // =========================================================================
+        const Icon = ({ name, className = 'w-4 h-4' }) => {
+            const icons = {
+                shield: (
+                    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                        <path d="m9 12 2 2 4-4" />
+                    </svg>
+                ),
+                lock: (
+                    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                        <rect width="18" height="11" x="3" y="11" rx="2" ry="2" />
+                        <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                    </svg>
+                ),
+                unlock: (
+                    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                        <rect width="18" height="11" x="3" y="11" rx="2" ry="2" />
+                        <path d="M7 11V7a5 5 0 0 1 9.9-1" />
+                    </svg>
+                ),
+                key: (
+                    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                        <circle cx="7.5" cy="15.5" r="5.5" />
+                        <path d="m21 2-9.6 9.6" />
+                        <path d="m15.5 7.5 3 3L22 7l-3-3" />
+                    </svg>
+                ),
+                upload: (
+                    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                        <polyline points="17 8 12 3 7 8" />
+                        <line x1="12" x2="12" y1="3" y2="15" />
+                    </svg>
+                ),
+                download: (
+                    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                        <polyline points="7 10 12 15 17 10" />
+                        <line x1="12" x2="12" y1="15" y2="3" />
+                    </svg>
+                ),
+                eye: (
+                    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z" />
+                        <circle cx="12" cy="12" r="3" />
+                    </svg>
+                ),
+                eyeOff: (
+                    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M9.88 9.88a3 3 0 1 0 4.24 4.24" />
+                        <path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68" />
+                        <path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61" />
+                        <line x1="2" x2="22" y1="2" y2="22" />
+                    </svg>
+                ),
+                trash: (
+                    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M3 6h18" />
+                        <path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6" />
+                        <path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" />
+                    </svg>
+                ),
+                copy: (
+                    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                        <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+                        <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+                    </svg>
+                ),
+                binary: (
+                    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                        <rect x="14" y="14" width="4" height="6" rx="2" />
+                        <rect x="6" y="4" width="4" height="6" rx="2" />
+                        <path d="M6 20h4" />
+                        <path d="M14 10h4" />
+                        <path d="M6 14h2v6" />
+                        <path d="M14 4h2v6" />
+                    </svg>
+                ),
+                server: (
+                    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                        <rect width="20" height="8" x="2" y="2" rx="2" ry="2" />
+                        <rect width="20" height="8" x="2" y="14" rx="2" ry="2" />
+                        <line x1="6" x2="6.01" y1="6" y2="6" />
+                        <line x1="6" x2="6.01" y1="18" y2="18" />
+                    </svg>
+                ),
+                file: (
+                    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z" />
+                        <polyline points="14 2 14 8 20 8" />
+                    </svg>
+                ),
+                search: (
+                    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                        <circle cx="11" cy="11" r="8" />
+                        <path d="m21 21-4.3-4.3" />
+                    </svg>
+                ),
+                alert: (
+                    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
+                        <line x1="12" x2="12" y1="9" y2="13" />
+                        <line x1="12" x2="12.01" y1="17" y2="17" />
+                    </svg>
+                ),
+                check: (
+                    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                        <polyline points="20 6 9 17 4 12" />
+                    </svg>
+                ),
+                terminal: (
+                    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                        <polyline points="4 17 10 11 4 5" />
+                        <line x1="12" x2="20" y1="19" y2="19" />
+                    </svg>
+                ),
+                sparkles: (
+                    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z" />
+                    </svg>
+                ),
+                close: (
+                    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                        <line x1="18" y1="6" x2="6" y2="18" />
+                        <line x1="6" y1="6" x2="18" y2="18" />
+                    </svg>
+                ),
+            };
+            return icons[name] || null;
+        };
+
+        // =========================================================================
+        // 5. MAIN APPLICATION: AEGISVAULT ZERO
+        // =========================================================================
+        const App = () => {
+            // Vault Session & Master Password (Held exclusively in React memory)
+            const [masterPassword, setMasterPassword] = useState('');
+            const [passwordInput, setPasswordInput] = useState('');
+            const [showPassword, setShowPassword] = useState(false);
+            const [isUnlocked, setIsUnlocked] = useState(false);
+
+            // Backend Mode ('express' | 'browser-vault' | 'checking')
+            const [storageMode, setStorageMode] = useState('checking');
+            const [apiBaseUrl, setApiBaseUrl] = useState(
+                window.location.port === '5000'
+                    ? `${window.location.origin}/api`
+                    : 'http://localhost:5000/api'
+            );
+
+            // Files & UI State
+            const [files, setFiles] = useState([]);
+            const [searchQuery, setSearchQuery] = useState('');
+            const [filterType, setFilterType] = useState('all');
+            const [selectedFileId, setSelectedFileId] = useState(null);
+            const [selectedBlobBytes, setSelectedBlobBytes] = useState(null);
+            const [isLoadingBlob, setIsLoadingBlob] = useState(false);
+
+            // Upload / Encryption Pipeline State
+            const [isDragOver, setIsDragOver] = useState(false);
+            const [pipelineStage, setPipelineStage] = useState(null); // { step, filename, progress }
+            const fileInputRef = useRef(null);
+
+            // Preview Modal State (In-Memory Decrypted Object URL / Text)
+            const [previewModal, setPreviewModal] = useState(null);
+
+            // Audit Console & Toasts
+            const [auditLogs, setAuditLogs] = useState([]);
+            const [toasts, setToasts] = useState([]);
+
+            const pushToast = (title, detail, type = 'info') => {
+                const id = generateUUID();
+                setToasts((prev) => [{ id, title, detail, type }, ...prev].slice(0, 4));
+                setTimeout(() => {
+                    setToasts((prev) => prev.filter((t) => t.id !== id));
+                }, 4600);
+            };
+
+            const logCryptoEvent = (stage, message, metrics = '') => {
+                const timestamp = new Date().toLocaleTimeString('en-US', { hour12: false });
+                setAuditLogs((prev) => [
+                    { id: generateUUID(), timestamp, stage, message, metrics },
+                    ...prev.slice(0, 29),
+                ]);
+            };
+
+            // Detect Express Backend vs Browser IndexedDB Vault
+            const detectStorageBackend = async (urlToTest = apiBaseUrl) => {
+                try {
+                    const controller = new AbortController();
+                    const timer = setTimeout(() => controller.abort(), 1400);
+                    const res = await fetch(`${urlToTest}/health`, { signal: controller.signal });
+                    clearTimeout(timer);
+                    if (res.ok) {
+                        setStorageMode('express');
+                        logCryptoEvent('NET', `Connected to Express Zero-Knowledge API (${urlToTest})`);
+                        return 'express';
+                    }
+                } catch (_) {
+                    // Fallback gracefully to browser IndexedDB encrypted storage
+                }
+                setStorageMode('browser-vault');
+                logCryptoEvent('VAULT', 'Express server offline — active Browser IndexedDB Encrypted Vault');
+                return 'browser-vault';
+            };
+
+            // Seed 3 authentic encrypted files in IndexedDB on first-ever unlock if empty
+            const seedDemoEncryptedFiles = async (pwd) => {
+                const existing = await idbGetAll();
+                if (existing.length > 0) return;
+
+                const demoDocs = [
+                    {
+                        name: 'zero-knowledge-architecture-spec.md',
+                        mimeType: 'text/markdown',
+                        content: `# AegisVault Zero — Cryptographic Wire Specification\n\n- Cipher Suite: AES-256-GCM (NIST SP 800-38D)\n- Key Derivation: PBKDF2-HMAC-SHA256 (100,000 iterations)\n- Salt Length: 128 bits (16 bytes CSPRNG per file)\n- IV / Nonce Length: 96 bits (12 bytes CSPRNG per encryption)\n- Binary Wire Frame: [0..15 Salt][16..27 IV][28..N-17 Ciphertext][N-16..N-1 GCM Auth Tag]\n\nZero plaintext bytes or master password material ever leave the client browser.`
+                    },
+                    {
+                        name: 'sdn-ddos-mitigation-dataset-sample.json',
+                        mimeType: 'application/json',
+                        content: JSON.stringify({
+                            experiment: "SDN Real-Time DDoS Detection",
+                            classifier: "Hybrid Random Forest + Entropy Flow Inspector",
+                            metrics: { accuracy: 0.9942, f1_score: 0.9938, false_positive_rate: 0.0021 },
+                            status: "Encrypted Client-Side Before Cloud Sync"
+                        }, null, 2)
+                    },
+                    {
+                        name: 'incident-response-key-ceremony.txt',
+                        mimeType: 'text/plain',
+                        content: "CONFIDENTIAL SECURITY RUNBOOK\n=============================\n1. Never transmit raw PBKDF2 derived keys over HTTP/TLS.\n2. Always verify 128-bit GCM authentication tag prior to plaintext buffer allocation.\n3. Purge React state & revoke Blob ObjectURLs immediately upon session lock."
+                    }
+                ];
+
+                for (const doc of demoDocs) {
+                    const rawBytes = new TextEncoder().encode(doc.content);
+                    const { packed } = await encryptBufferClientSide(rawBytes.buffer, pwd);
+                    const id = generateUUID();
+                    await idbPut({
+                        id,
+                        originalName: doc.name,
+                        storedName: `${id}.enc`,
+                        size: packed.byteLength,
+                        uploadedAt: new Date(Date.now() - Math.floor(Math.random() * 86400000)).toISOString(),
+                        mimeType: doc.mimeType,
+                        encryptedBlob: packed,
+                    });
+                }
+                logCryptoEvent('SEED', 'Initialized 3 AES-256-GCM encrypted sample artifacts in local vault');
+            };
+
+            const loadVaultFiles = async (modeOverride) => {
+                const activeMode = modeOverride || storageMode;
+                if (activeMode === 'express') {
+                    try {
+                        const res = await fetch(`${apiBaseUrl}/files`);
+                        const data = await res.json();
+                        setFiles(data.files || []);
+                    } catch (err) {
+                        pushToast('Sync Warning', 'Lost connection to Express server; switching to local vault.', 'warning');
+                        setStorageMode('browser-vault');
+                        const local = await idbGetAll();
+                        setFiles(local.sort((a, b) => new Date(b.uploadedAt) - new Date(a.uploadedAt)));
+                    }
+                } else {
+                    const local = await idbGetAll();
+                    setFiles(local.sort((a, b) => new Date(b.uploadedAt) - new Date(a.uploadedAt)));
+                }
+            };
+
+            useEffect(() => {
+                detectStorageBackend().then((mode) => loadVaultFiles(mode));
+            }, []);
+
+            // Fetch encrypted bytes when selecting a file for the Hex Inspector
+            useEffect(() => {
+                if (!selectedFileId) {
+                    setSelectedBlobBytes(null);
+                    return;
+                }
+                let cancelled = false;
+                (async () => {
+                    setIsLoadingBlob(true);
+                    try {
+                        if (storageMode === 'express') {
+                            const res = await fetch(`${apiBaseUrl}/download/${selectedFileId}`);
+                            const buf = await res.arrayBuffer();
+                            if (!cancelled) setSelectedBlobBytes(new Uint8Array(buf));
+                        } else {
+                            const rec = await idbGetById(selectedFileId);
+                            if (!cancelled && rec) setSelectedBlobBytes(new Uint8Array(rec.encryptedBlob));
+                        }
+                    } catch (err) {
+                        if (!cancelled) setSelectedBlobBytes(null);
+                    } finally {
+                        if (!cancelled) setIsLoadingBlob(false);
+                    }
+                })();
+                return () => { cancelled = true; };
+            }, [selectedFileId, storageMode, files]);
+
+            // Unlock Vault Handler
+            const handleUnlockVault = async (e) => {
+                if (e) e.preventDefault();
+                if (passwordInput.trim().length < 6) {
+                    pushToast('Key Policy Violation', 'Master password must be at least 6 characters.', 'error');
+                    return;
+                }
+                const pwd = passwordInput;
+                setMasterPassword(pwd);
+                setPasswordInput('');
+                setIsUnlocked(true);
+                logCryptoEvent('AUTH', 'Master password loaded into volatile browser RAM (never transmitted)');
+
+                const mode = storageMode === 'checking' ? await detectStorageBackend() : storageMode;
+                if (mode === 'browser-vault') {
+                    await seedDemoEncryptedFiles(pwd);
+                }
+                await loadVaultFiles(mode);
+                pushToast('Zero-Knowledge Session Active', 'PBKDF2-SHA256 + AES-256-GCM engine armed in memory.', 'success');
+            };
+
+            // Lock Vault & Purge Memory
+            const handleLockVault = () => {
+                if (previewModal?.objectUrl) {
+                    URL.revokeObjectURL(previewModal.objectUrl);
+                }
+                setPreviewModal(null);
+                setMasterPassword('');
+                setPasswordInput('');
+                setIsUnlocked(false);
+                setSelectedFileId(null);
+                setSelectedBlobBytes(null);
+                logCryptoEvent('LOCK', 'Vault locked — master password and decrypted buffers purged from RAM');
+                pushToast('Vault Locked', 'Cryptographic session keys wiped from memory.', 'info');
+            };
+
+            // Encrypt & Upload Multi-File Pipeline
+            const processFilesUpload = async (fileList) => {
+                if (!isUnlocked || !masterPassword) {
+                    pushToast('Vault Locked', 'Unlock your vault with a master password first.', 'warning');
+                    return;
+                }
+                const items = Array.from(fileList);
+                for (const file of items) {
+                    if (file.size > 100 * 1024 * 1024) {
+                        pushToast('Size Limit Exceeded', `${file.name} exceeds the 100MB limit.`, 'error');
+                        continue;
+                    }
+
+                    try {
+                        setPipelineStage({ step: 'READING', filename: file.name, progress: 22 });
+                        const arrayBuffer = await file.arrayBuffer();
+
+                        setPipelineStage({ step: 'DERIVING PBKDF2 + ENCRYPTING AES-256-GCM', filename: file.name, progress: 64 });
+                        const { packed, durationMs } = await encryptBufferClientSide(arrayBuffer, masterPassword);
+
+                        logCryptoEvent(
+                            'ENCRYPT',
+                            `Encrypted "${file.name}" (${formatBytes(file.size)} → ${formatBytes(packed.byteLength)})`,
+                            `${durationMs}ms • +28B Header/16B Tag`
+                        );
+
+                        setPipelineStage({ step: 'TRANSMITTING OPAQUE CIPHERTEXT BLOB', filename: file.name, progress: 88 });
+
+                        let newId = null;
+                        if (storageMode === 'express') {
+                            const formData = new FormData();
+                            formData.append('file', new Blob([packed]), `${file.name}.enc`);
+                            formData.append('fileName', file.name);
+                            formData.append('mimeType', file.type || 'application/octet-stream');
+
+                            const res = await fetch(`${apiBaseUrl}/upload`, {
+                                method: 'POST',
+                                body: formData,
+                            });
+                            if (!res.ok) throw new Error('Express server rejected encrypted upload');
+                            const data = await res.json();
+                            newId = data.fileId;
+                        } else {
+                            newId = generateUUID();
+                            await idbPut({
+                                id: newId,
+                                originalName: file.name,
+                                storedName: `${newId}.enc`,
+                                size: packed.byteLength,
+                                uploadedAt: new Date().toISOString(),
+                                mimeType: file.type || 'application/octet-stream',
+                                encryptedBlob: packed,
+                            });
+                        }
+
+                        setPipelineStage({ step: 'COMMITTED TO ZERO-KNOWLEDGE STORE', filename: file.name, progress: 100 });
+                        await loadVaultFiles();
+                        setSelectedFileId(newId);
+                        pushToast('Encrypted & Stored', `"${file.name}" sealed with AES-256-GCM (${durationMs}ms).`, 'success');
+                    } catch (err) {
+                        logCryptoEvent('ERROR', `Encryption/upload failed for "${file.name}": ${err.message}`);
+                        pushToast('Encryption Error', err.message, 'error');
+                    }
+                }
+                setTimeout(() => setPipelineStage(null), 700);
+            };
+
+            // Fetch Encrypted Blob Helper
+            const fetchEncryptedBlobForFile = async (fileId) => {
+                if (storageMode === 'express') {
+                    const res = await fetch(`${apiBaseUrl}/download/${fileId}`);
+                    if (!res.ok) throw new Error('Failed to fetch encrypted blob from server');
+                    return new Uint8Array(await res.arrayBuffer());
+                } else {
+                    const rec = await idbGetById(fileId);
+                    if (!rec) throw new Error('Encrypted record not found in local vault');
+                    return new Uint8Array(rec.encryptedBlob);
+                }
+            };
+
+            // Download & Decrypt to Disk
+            const handleDownloadDecrypted = async (file) => {
+                if (!isUnlocked) return;
+                try {
+                    const packed = await fetchEncryptedBlobForFile(file.id);
+                    const { decryptedBytes, durationMs } = await decryptBufferClientSide(packed, masterPassword);
+
+                    const blob = new Blob([decryptedBytes], { type: file.mimeType || 'application/octet-stream' });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = file.originalName;
+                    document.body.appendChild(a);
+                    a.click();
+                    a.remove();
+                    setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+                    logCryptoEvent(
+                        'DECRYPT',
+                        `Verified GCM tag & decrypted "${file.originalName}" to disk`,
+                        `${durationMs}ms`
+                    );
+                    pushToast('Decrypted & Downloaded', `"${file.originalName}" verified intact (${durationMs}ms).`, 'success');
+                } catch (err) {
+                    logCryptoEvent('TAMPER/AUTH', `Decryption rejected for "${file.originalName}": ${err.message}`);
+                    pushToast('Decryption Blocked', err.message, 'error');
+                }
+            };
+
+            // Download Raw Encrypted .enc Blob (Proves Zero-Knowledge Storage)
+            const handleDownloadRawCiphertext = async (file) => {
+                try {
+                    const packed = await fetchEncryptedBlobForFile(file.id);
+                    const blob = new Blob([packed], { type: 'application/octet-stream' });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `${file.originalName}.enc`;
+                    document.body.appendChild(a);
+                    a.click();
+                    a.remove();
+                    setTimeout(() => URL.revokeObjectURL(url), 1000);
+                    logCryptoEvent('EXPORT', `Exported raw encrypted ciphertext "${file.originalName}.enc"`);
+                    pushToast('Raw Ciphertext Exported', 'Contains [16B Salt][12B IV][AES-GCM Ciphertext] only.', 'info');
+                } catch (err) {
+                    pushToast('Export Error', err.message, 'error');
+                }
+            };
+
+            // In-Memory RAM Decrypted Preview
+            const handlePreviewInMemory = async (file) => {
+                if (!isUnlocked) return;
+                try {
+                    const packed = await fetchEncryptedBlobForFile(file.id);
+                    const { decryptedBytes, durationMs } = await decryptBufferClientSide(packed, masterPassword);
+                    const category = getFileCategory(file.mimeType, file.originalName);
+
+                    let textContent = null;
+                    let objectUrl = null;
+                    if (category === 'text') {
+                        textContent = new TextDecoder('utf-8', { fatal: false }).decode(decryptedBytes);
+                    } else if (category === 'image' || category === 'pdf') {
+                        const blob = new Blob([decryptedBytes], { type: file.mimeType || 'application/octet-stream' });
+                        objectUrl = URL.createObjectURL(blob);
+                    }
+
+                    logCryptoEvent(
+                        'PREVIEW',
+                        `Decrypted "${file.originalName}" strictly in browser RAM`,
+                        `${durationMs}ms • Zero disk write`
+                    );
+
+                    setPreviewModal({
+                        file,
+                        category,
+                        textContent,
+                        objectUrl,
+                        byteLength: decryptedBytes.byteLength,
+                        durationMs,
+                    });
+                } catch (err) {
+                    logCryptoEvent('AUTH FAIL', `Preview denied for "${file.originalName}": ${err.message}`);
+                    pushToast('GCM Verification Failed', err.message, 'error');
+                }
+            };
+
+            const closePreviewModal = () => {
+                if (previewModal?.objectUrl) {
+                    URL.revokeObjectURL(previewModal.objectUrl);
+                }
+                setPreviewModal(null);
+            };
+
+            // Live GCM Tamper / Wrong-Key Verification Test
+            const handleRunWrongKeyTest = async () => {
+                if (!selectedBlobBytes) return;
+                try {
+                    await decryptBufferClientSide(selectedBlobBytes, masterPassword + '_WRONG_KEY_TEST');
+                } catch (err) {
+                    logCryptoEvent('GCM-PROOF', 'Wrong-key decryption cleanly aborted by 128-bit GCM auth tag');
+                    pushToast('Integrity Proof Passed', 'AES-256-GCM rejected unauthorized key derivation.', 'success');
+                }
+            };
+
+            // Delete File
+            const handleDeleteFile = async (file) => {
+                try {
+                    if (storageMode === 'express') {
+                        const res = await fetch(`${apiBaseUrl}/files/${file.id}`, { method: 'DELETE' });
+                        if (!res.ok) throw new Error('Server failed to delete encrypted blob');
+                    } else {
+                        await idbDelete(file.id);
+                    }
+                    if (selectedFileId === file.id) {
+                        setSelectedFileId(null);
+                        setSelectedBlobBytes(null);
+                    }
+                    await loadVaultFiles();
+                    logCryptoEvent('PURGE', `Permanently erased "${file.originalName}" (${file.id.slice(0, 8)}...)`);
+                    pushToast('Blob Purged', `"${file.originalName}" deleted from storage.`, 'info');
+                } catch (err) {
+                    pushToast('Delete Error', err.message, 'error');
+                }
+            };
+
+            // Filtered Files & Stats
+            const filteredFiles = useMemo(() => {
+                return files.filter((f) => {
+                    const matchesSearch =
+                        f.originalName.toLowerCase().includes(searchQuery.toLowerCase()) ||
+                        f.id.toLowerCase().includes(searchQuery.toLowerCase());
+                    if (!matchesSearch) return false;
+                    if (filterType === 'all') return true;
+                    return getFileCategory(f.mimeType, f.originalName) === filterType;
+                });
+            }, [files, searchQuery, filterType]);
+
+            const totalEncryptedBytes = useMemo(
+                () => files.reduce((acc, f) => acc + (f.size || 0), 0),
+                [files]
+            );
+
+            const selectedFileMeta = useMemo(
+                () => files.find((f) => f.id === selectedFileId) || null,
+                [files, selectedFileId]
+            );
+
+            const entropy = useMemo(() => evaluatePasswordEntropy(passwordInput), [passwordInput]);
+
+            // =====================================================================
+            // RENDER: LOCKED ZERO-KNOWLEDGE VAULT GATE
+            // =====================================================================
+            if (!isUnlocked) {
+                return (
+                    <div className="min-h-screen flex flex-col justify-between p-4 sm:p-8 relative">
+                        {/* Top Telemetry Bar */}
+                        <header className="max-w-6xl w-full mx-auto flex flex-wrap items-center justify-between gap-4 py-2">
+                            <div className="flex items-center gap-3">
+                                <div className="w-10 h-10 rounded-xl bg-cyanpulse/10 border border-cyanpulse/30 flex items-center justify-center text-cyanpulse shadow-cyan-glow">
+                                    <Icon name="shield" className="w-5 h-5" />
+                                </div>
+                                <div>
+                                    <div className="font-display font-bold tracking-tight text-lg text-white flex items-center gap-2">
+                                        AEGISVAULT <span className="text-cyanpulse">ZERO</span>
+                                        <span className="text-[10px] font-mono uppercase px-2 py-0.5 rounded-full bg-white/5 border border-white/10 text-slate-300">
+                                            v2.0
+                                        </span>
+                                    </div>
+                                    <p className="text-xs text-slate-400 font-mono">
+                                        Client-Side AES-256-GCM • Zero-Knowledge Storage
+                                    </p>
+                                </div>
+                            </div>
+
+                            <div className="flex items-center gap-2.5 text-xs font-mono">
+                                <span className="px-3 py-1.5 rounded-lg glass-panel flex items-center gap-2 text-slate-300">
+                                    <span
+                                        className={`w-2 h-2 rounded-full ${
+                                            storageMode === 'express'
+                                                ? 'bg-emeraldvault animate-pulse'
+                                                : 'bg-cyanpulse'
+                                        }`}
+                                    />
+                                    {storageMode === 'express'
+                                        ? 'EXPRESS API :5000 ONLINE'
+                                        : 'BROWSER VAULT READY'}
+                                </span>
+                            </div>
+                        </header>
+
+                        {/* Center Vault Unlock Card */}
+                        <main className="max-w-xl w-full mx-auto my-auto py-8">
+                            <div className="glass-panel rounded-2xl p-6 sm:p-10 shadow-panel relative overflow-hidden">
+                                <div className="absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r from-transparent via-cyanpulse to-transparent opacity-80" />
+
+                                <div className="flex flex-col items-center text-center mb-8">
+                                    <div className="relative mb-5">
+                                        <div className="absolute inset-0 rounded-full bg-cyanpulse/20 blur-xl animate-pulse-ring" />
+                                        <div className="relative w-16 h-16 rounded-2xl bg-slatepanel border border-cyanpulse/40 flex items-center justify-center text-cyanpulse shadow-cyan-glow">
+                                            <Icon name="lock" className="w-8 h-8" />
+                                        </div>
+                                    </div>
+
+                                    <h1 className="font-display text-2xl sm:text-3xl font-bold text-white tracking-tight">
+                                        Initialize Master Vault Key
+                                    </h1>
+                                    <p className="text-sm text-slate-400 mt-2 max-w-md leading-relaxed">
+                                        Your passphrase derives a 256-bit AES-GCM key locally via{' '}
+                                        <span className="text-slate-200 font-mono text-xs">PBKDF2-SHA256 (100,000 iter)</span>.
+                                        Neither your password nor plaintext files ever touch the server.
+                                    </p>
+                                </div>
+
+                                <form onSubmit={handleUnlockVault} className="space-y-5">
+                                    <div>
+                                        <div className="flex items-center justify-between text-xs font-mono mb-2">
+                                            <label className="text-slate-300 uppercase tracking-wider">
+                                                Master Passphrase
+                                            </label>
+                                            <span className={entropy.textColor}>
+                                                {entropy.bits > 0 ? `${entropy.bits} bits • ${entropy.label}` : 'Min 6 chars'}
+                                            </span>
+                                        </div>
+
+                                        <div className="relative">
+                                            <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
+                                                <Icon name="key" className="w-4 h-4" />
+                                            </div>
+                                            <input
+                                                type={showPassword ? 'text' : 'password'}
+                                                value={passwordInput}
+                                                onChange={(e) => setPasswordInput(e.target.value)}
+                                                placeholder="Enter master passphrase (e.g. ZeroTrustVault#2026)"
+                                                autoFocus
+                                                className="w-full bg-void/90 border border-white/10 focus:border-cyanpulse focus:ring-2 focus:ring-cyanpulse/20 rounded-xl pl-10 pr-12 py-3.5 text-sm font-mono text-white placeholder-slate-500 outline-none transition"
+                                            />
+                                            <button
+                                                type="button"
+                                                onClick={() => setShowPassword(!showPassword)}
+                                                className="absolute inset-y-0 right-0 pr-3.5 flex items-center text-slate-400 hover:text-white transition"
+                                                title={showPassword ? 'Hide passphrase' : 'Show passphrase'}
+                                            >
+                                                <Icon name={showPassword ? 'eyeOff' : 'eye'} className="w-4 h-4" />
+                                            </button>
+                                        </div>
+
+                                        {/* 4-Segment Cryptographic Entropy Meter */}
+                                        <div className="grid grid-cols-4 gap-1.5 mt-2.5">
+                                            {[1, 2, 3, 4].map((lvl) => (
+                                                <div
+                                                    key={lvl}
+                                                    className={`h-1.5 rounded-full transition-all duration-300 ${
+                                                        entropy.score >= lvl ? entropy.color : 'bg-white/10'
+                                                    }`}
+                                                />
+                                            ))}
+                                        </div>
+                                    </div>
+
+                                    {/* Optional Express Endpoint Override */}
+                                    <details className="group rounded-xl bg-void/60 border border-white/5 px-3.5 py-2.5 text-xs">
+                                        <summary className="cursor-pointer font-mono text-slate-400 hover:text-slate-200 flex items-center justify-between select-none">
+                                            <span className="flex items-center gap-2">
+                                                <Icon name="server" className="w-3.5 h-3.5 text-cyanpulse" />
+                                                Storage Backend Configuration
+                                            </span>
+                                            <span className="text-[11px] text-slate-500 group-open:rotate-180 transition-transform">▼</span>
+                                        </summary>
+                                        <div className="mt-3 pt-2.5 border-t border-white/5 space-y-2">
+                                            <label className="block text-[11px] font-mono text-slate-400">
+                                                Express REST API URL (Auto-falls back to Browser IndexedDB if offline)
+                                            </label>
+                                            <div className="flex gap-2">
+                                                <input
+                                                    type="text"
+                                                    value={apiBaseUrl}
+                                                    onChange={(e) => setApiBaseUrl(e.target.value)}
+                                                    className="flex-1 bg-obsidian border border-white/10 rounded-lg px-2.5 py-1.5 font-mono text-xs text-slate-200 outline-none focus:border-cyanpulse"
+                                                />
+                                                <button
+                                                    type="button"
+                                                    onClick={() => detectStorageBackend(apiBaseUrl)}
+                                                    className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 font-mono text-xs text-cyanpulse transition"
+                                                >
+                                                    Probe
+                                                </button>
+                                            </div>
+                                        </div>
+                                    </details>
+
+                                    <button
+                                        type="submit"
+                                        disabled={passwordInput.trim().length < 6}
+                                        className="w-full py-3.5 px-5 rounded-xl font-display font-semibold text-sm tracking-wide transition-all flex items-center justify-center gap-2 bg-cyanpulse text-void hover:bg-cyanpulse/90 disabled:opacity-35 disabled:cursor-not-allowed shadow-cyan-glow"
+                                    >
+                                        <Icon name="unlock" className="w-4 h-4" />
+                                        Derive Key & Unlock Encrypted Vault
+                                    </button>
+                                </form>
+
+                                {/* Wire Format Architecture Strip */}
+                                <div className="mt-7 pt-6 border-t border-white/10">
+                                    <div className="text-[11px] font-mono uppercase tracking-wider text-slate-400 mb-2.5 flex items-center justify-between">
+                                        <span>Zero-Knowledge Binary Wire Layout</span>
+                                        <span className="text-emeraldvault">NIST SP 800-38D</span>
+                                    </div>
+                                    <div className="grid grid-cols-12 gap-1 font-mono text-[11px] text-center">
+                                        <div className="col-span-3 py-1.5 rounded bg-cyanpulse/15 border border-cyanpulse/30 text-cyanpulse">
+                                            16B Salt
+                                        </div>
+                                        <div className="col-span-2 py-1.5 rounded bg-violetiv/15 border border-violetiv/30 text-violetiv">
+                                            12B IV
+                                        </div>
+                                        <div className="col-span-5 py-1.5 rounded bg-emeraldvault/15 border border-emeraldvault/30 text-emeraldvault">
+                                            AES-256-GCM Ciphertext
+                                        </div>
+                                        <div className="col-span-2 py-1.5 rounded bg-amberalert/15 border border-amberalert/30 text-amberalert">
+                                            16B Tag
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        </main>
+
+                        <footer className="max-w-6xl w-full mx-auto text-center text-xs font-mono text-slate-500 py-2">
+                            AegisVault Zero • Web Crypto API Native Implementation • Zero Server-Side Key Exposure
+                        </footer>
+                    </div>
+                );
+            }
+
+            // =====================================================================
+            // RENDER: UNLOCKED ZERO-KNOWLEDGE WORKSPACE
+            // =====================================================================
+            return (
+                <div className="min-h-screen flex flex-col">
+                    {/* Toast Notification Stack */}
+                    <div className="fixed bottom-5 right-5 z-50 flex flex-col gap-2.5 max-w-sm w-full pointer-events-none px-4 sm:px-0">
+                        {toasts.map((t) => (
+                            <div
+                                key={t.id}
+                                className={`pointer-events-auto glass-panel rounded-xl p-3.5 shadow-panel border-l-4 flex items-start justify-between gap-3 transition-all ${
+                                    t.type === 'success'
+                                        ? 'border-l-emeraldvault'
+                                        : t.type === 'error'
+                                        ? 'border-l-crimsonlock'
+                                        : t.type === 'warning'
+                                        ? 'border-l-amberalert'
+                                        : 'border-l-cyanpulse'
+                                }`}
+                            >
+                                <div>
+                                    <div className="text-xs font-semibold text-white">{t.title}</div>
+                                    <div className="text-xs text-slate-300 mt-0.5 leading-snug">{t.detail}</div>
+                                </div>
+                                <button
+                                    onClick={() => setToasts((prev) => prev.filter((item) => item.id !== t.id))}
+                                    className="text-slate-400 hover:text-white"
+                                >
+                                    <Icon name="close" className="w-3.5 h-3.5" />
+                                </button>
+                            </div>
+                        ))}
+                    </div>
+
+                    {/* Top Command Header */}
+                    <header className="sticky top-0 z-30 glass-panel border-b border-white/10">
+                        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
+                            <div className="flex items-center gap-3">
+                                <div className="w-9 h-9 rounded-xl bg-cyanpulse/15 border border-cyanpulse/35 flex items-center justify-center text-cyanpulse shadow-cyan-glow">
+                                    <Icon name="shield" className="w-5 h-5" />
+                                </div>
+                                <div>
+                                    <div className="font-display font-bold text-base sm:text-lg text-white tracking-tight flex items-center gap-2">
+                                        AEGISVAULT <span className="text-cyanpulse">ZERO</span>
+                                    </div>
+                                    <div className="hidden sm:flex items-center gap-2 text-[11px] font-mono text-slate-400">
+                                        <span className="text-emeraldvault">● AES-256-GCM ARMED</span>
+                                        <span>•</span>
+                                        <span>PBKDF2-SHA256 (100K)</span>
+                                    </div>
+                                </div>
+                            </div>
+
+                            {/* Center Search Bar */}
+                            <div className="hidden md:flex items-center flex-1 max-w-md mx-4">
+                                <div className="relative w-full">
+                                    <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-400">
+                                        <Icon name="search" className="w-4 h-4" />
+                                    </div>
+                                    <input
+                                        type="text"
+                                        value={searchQuery}
+                                        onChange={(e) => setSearchQuery(e.target.value)}
+                                        placeholder="Filter encrypted vault by filename or UUID..."
+                                        className="w-full bg-void/80 border border-white/10 focus:border-cyanpulse rounded-xl pl-9 pr-4 py-2 text-xs font-mono text-white placeholder-slate-500 outline-none transition"
+                                    />
+                                </div>
+                            </div>
+
+                            {/* Right Session Controls */}
+                            <div className="flex items-center gap-2.5">
+                                <button
+                                    onClick={() => detectStorageBackend()}
+                                    title="Click to re-probe Express API at localhost:5000"
+                                    className="px-3 py-1.5 rounded-lg bg-void/80 border border-white/10 hover:border-white/20 text-xs font-mono flex items-center gap-2 text-slate-300 transition"
+                                >
+                                    <span
+                                        className={`w-2 h-2 rounded-full ${
+                                            storageMode === 'express'
+                                                ? 'bg-emeraldvault animate-pulse'
+                                                : 'bg-cyanpulse'
+                                        }`}
+                                    />
+                                    <span className="hidden sm:inline">
+                                        {storageMode === 'express' ? 'Express :5000' : 'Local Vault (IDB)'}
+                                    </span>
+                                </button>
+
+                                <button
+                                    onClick={handleLockVault}
+                                    className="px-3.5 py-1.5 rounded-lg bg-crimsonlock/15 hover:bg-crimsonlock/25 border border-crimsonlock/35 text-crimsonlock text-xs font-mono font-semibold flex items-center gap-1.5 transition"
+                                >
+                                    <Icon name="lock" className="w-3.5 h-3.5" />
+                                    <span>Lock & Wipe RAM</span>
+                                </button>
+                            </div>
+                        </div>
+                    </header>
+
+                    {/* Main 12-Column Workspace */}
+                    <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
+                        {/* LEFT COLUMN (7 cols): Telemetry, Drag-and-Drop Encryption Zone & File Vault */}
+                        <div className="lg:col-span-7 space-y-6">
+                            {/* Cryptographic Telemetry Strip */}
+                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                                <div className="glass-panel rounded-xl p-3.5">
+                                    <div className="text-[11px] font-mono text-slate-400 uppercase">Vault Objects</div>
+                                    <div className="font-display text-2xl font-bold text-white mt-1">{files.length}</div>
+                                    <div className="text-[11px] font-mono text-emeraldvault mt-0.5">100% Encrypted</div>
+                                </div>
+                                <div className="glass-panel rounded-xl p-3.5">
+                                    <div className="text-[11px] font-mono text-slate-400 uppercase">Cipher Storage</div>
+                                    <div className="font-display text-2xl font-bold text-white mt-1">
+                                        {formatBytes(totalEncryptedBytes)}
+                                    </div>
+                                    <div className="text-[11px] font-mono text-cyanpulse mt-0.5">+28B Salt/IV Overhead</div>
+                                </div>
+                                <div className="glass-panel rounded-xl p-3.5">
+                                    <div className="text-[11px] font-mono text-slate-400 uppercase">Key Derivation</div>
+                                    <div className="font-display text-xl font-bold text-white mt-1">PBKDF2</div>
+                                    <div className="text-[11px] font-mono text-slate-400 mt-0.5">100,000 × SHA-256</div>
+                                </div>
+                                <div className="glass-panel rounded-xl p-3.5">
+                                    <div className="text-[11px] font-mono text-slate-400 uppercase">Server Knowledge</div>
+                                    <div className="font-display text-xl font-bold text-emeraldvault mt-1">0.00%</div>
+                                    <div className="text-[11px] font-mono text-slate-400 mt-0.5">Zero-Knowledge</div>
+                                </div>
+                            </div>
+
+                            {/* Client-Side Encryption Dropzone */}
+                            <div
+                                onDragOver={(e) => {
+                                    e.preventDefault();
+                                    setIsDragOver(true);
+                                }}
+                                onDragLeave={() => setIsDragOver(false)}
+                                onDrop={(e) => {
+                                    e.preventDefault();
+                                    setIsDragOver(false);
+                                    if (e.dataTransfer.files?.length) {
+                                        processFilesUpload(e.dataTransfer.files);
+                                    }
+                                }}
+                                onClick={() => fileInputRef.current?.click()}
+                                className={`relative rounded-2xl p-7 text-center cursor-pointer transition-all overflow-hidden border-2 border-dashed ${
+                                    isDragOver
+                                        ? 'border-cyanpulse bg-cyanpulse/10 shadow-cyan-glow scale-[1.01]'
+                                        : 'border-white/15 hover:border-cyanpulse/60 glass-panel'
+                                }`}
+                            >
+                                <input
+                                    ref={fileInputRef}
+                                    type="file"
+                                    multiple
+                                    className="hidden"
+                                    onChange={(e) => {
+                                        if (e.target.files?.length) {
+                                            processFilesUpload(e.target.files);
+                                            e.target.value = '';
+                                        }
+                                    }}
+                                />
+
+                                {pipelineStage ? (
+                                    <div className="py-3 space-y-3">
+                                        <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-cyanpulse/15 border border-cyanpulse/30 text-cyanpulse font-mono text-xs">
+                                            <Icon name="sparkles" className="w-3.5 h-3.5 animate-spin" />
+                                            {pipelineStage.step}
+                                        </div>
+                                        <div className="text-sm font-mono text-white truncate max-w-md mx-auto">
+                                            {pipelineStage.filename}
+                                        </div>
+                                        <div className="max-w-md mx-auto h-2 rounded-full bg-void overflow-hidden border border-white/10">
+                                            <div
+                                                className="h-full bg-gradient-to-r from-cyanpulse to-emeraldvault transition-all duration-300"
+                                                style={{ width: `${pipelineStage.progress}%` }}
+                                            />
+                                        </div>
+                                    </div>
+                                ) : (
+                                    <div className="space-y-2.5">
+                                        <div className="w-12 h-12 rounded-2xl bg-cyanpulse/10 border border-cyanpulse/30 text-cyanpulse flex items-center justify-center mx-auto">
+                                            <Icon name="upload" className="w-6 h-6" />
+                                        </div>
+                                        <div className="font-display font-semibold text-base sm:text-lg text-white">
+                                            Drop files to encrypt locally before cloud sync
+                                        </div>
+                                        <p className="text-xs text-slate-400 max-w-md mx-auto">
+                                            Each file receives a fresh 128-bit CSPRNG Salt and 96-bit IV, encrypted with{' '}
+                                            <span className="font-mono text-slate-200">AES-256-GCM</span> in your browser prior to upload.
+                                        </p>
+                                    </div>
+                                )}
+                            </div>
+
+                            {/* Encrypted Vault File List */}
+                            <div className="glass-panel rounded-2xl overflow-hidden">
+                                <div className="px-5 py-4 border-b border-white/10 flex flex-wrap items-center justify-between gap-3">
+                                    <div className="flex items-center gap-2">
+                                        <h2 className="font-display font-semibold text-base text-white">
+                                            Encrypted Vault Repository
+                                        </h2>
+                                        <span className="px-2 py-0.5 rounded-full text-xs font-mono bg-white/5 text-slate-300">
+                                            {filteredFiles.length}
+                                        </span>
+                                    </div>
+
+                                    {/* Category Filter Pills */}
+                                    <div className="flex items-center gap-1 bg-void/80 p-1 rounded-lg border border-white/5 text-xs font-mono">
+                                        {['all', 'text', 'image', 'pdf', 'binary'].map((cat) => (
+                                            <button
+                                                key={cat}
+                                                onClick={() => setFilterType(cat)}
+                                                className={`px-2.5 py-1 rounded-md capitalize transition ${
+                                                    filterType === cat
+                                                        ? 'bg-cyanpulse text-void font-semibold'
+                                                        : 'text-slate-400 hover:text-white'
+                                                }`}
+                                            >
+                                                {cat}
+                                            </button>
+                                        ))}
+                                    </div>
+                                </div>
+
+                                {filteredFiles.length === 0 ? (
+                                    <div className="p-12 text-center space-y-2">
+                                        <div className="text-slate-500 font-mono text-sm">
+                                            No encrypted artifacts match your filter.
+                                        </div>
+                                        <div className="text-xs text-slate-600">
+                                            Upload a file above to seal it with AES-256-GCM.
+                                        </div>
+                                    </div>
+                                ) : (
+                                    <div className="divide-y divide-white/5">
+                                        {filteredFiles.map((file) => {
+                                            const isSelected = selectedFileId === file.id;
+                                            return (
+                                                <div
+                                                    key={file.id}
+                                                    onClick={() => setSelectedFileId(file.id)}
+                                                    className={`p-4 sm:px-5 transition cursor-pointer flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                                                        isSelected
+                                                            ? 'bg-cyanpulse/[0.07] border-l-2 border-l-cyanpulse'
+                                                            : 'hover:bg-white/[0.025]'
+                                                    }`}
+                                                >
+                                                    <div className="min-w-0 flex-1">
+                                                        <div className="flex items-center gap-2.5">
+                                                            <span className="p-1.5 rounded-lg bg-emeraldvault/10 border border-emeraldvault/25 text-emeraldvault shrink-0">
+                                                                <Icon name="lock" className="w-3.5 h-3.5" />
+                                                            </span>
+                                                            <span className="font-medium text-sm text-white truncate">
+                                                                {file.originalName}
+                                                            </span>
+                                                            <span className="hidden sm:inline-block px-2 py-0.5 rounded text-[10px] font-mono bg-white/5 text-slate-400 border border-white/10 shrink-0">
+                                                                .enc
+                                                            </span>
+                                                        </div>
+                                                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1.5 text-xs font-mono text-slate-400">
+                                                            <span>{formatBytes(file.size)}</span>
+                                                            <span>•</span>
+                                                            <span>{new Date(file.uploadedAt).toLocaleString()}</span>
+                                                            <span>•</span>
+                                                            <span className="text-slate-500">ID: {file.id.slice(0, 8)}…</span>
+                                                        </div>
+                                                    </div>
+
+                                                    {/* File Actions */}
+                                                    <div
+                                                        className="flex items-center gap-1.5 shrink-0"
+                                                        onClick={(e) => e.stopPropagation()}
+                                                    >
+                                                        <button
+                                                            onClick={() => handlePreviewInMemory(file)}
+                                                            title="Decrypt in RAM & Preview"
+                                                            className="px-2.5 py-1.5 rounded-lg bg-cyanpulse/15 hover:bg-cyanpulse/25 border border-cyanpulse/30 text-cyanpulse text-xs font-mono flex items-center gap-1 transition"
+                                                        >
+                                                            <Icon name="eye" className="w-3.5 h-3.5" />
+                                                            <span>Decrypt View</span>
+                                                        </button>
+                                                        <button
+                                                            onClick={() => handleDownloadDecrypted(file)}
+                                                            title="Decrypt & Download Original File"
+                                                            className="p-1.5 rounded-lg bg-emeraldvault/15 hover:bg-emeraldvault/25 border border-emeraldvault/30 text-emeraldvault transition"
+                                                        >
+                                                            <Icon name="download" className="w-4 h-4" />
+                                                        </button>
+                                                        <button
+                                                            onClick={() => {
+                                                                navigator.clipboard.writeText(file.id);
+                                                                pushToast('UUID Copied', `Copied ${file.id}`, 'info');
+                                                            }}
+                                                            title="Copy File UUID"
+                                                            className="p-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300 transition"
+                                                        >
+                                                            <Icon name="copy" className="w-4 h-4" />
+                                                        </button>
+                                                        <button
+                                                            onClick={() => handleDeleteFile(file)}
+                                                            title="Delete Encrypted Blob"
+                                                            className="p-1.5 rounded-lg bg-crimsonlock/10 hover:bg-crimsonlock/20 border border-crimsonlock/25 text-crimsonlock transition"
+                                                        >
+                                                            <Icon name="trash" className="w-4 h-4" />
+                                                        </button>
+                                                    </div>
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
+                                )}
+                            </div>
+                        </div>
+
+                        {/* RIGHT COLUMN (5 cols): Zero-Knowledge Binary Inspector & Crypto Audit Log */}
+                        <div className="lg:col-span-5 space-y-6">
+                            {/* Zero-Knowledge Binary Wire Inspector */}
+                            <div className="glass-panel rounded-2xl p-5 space-y-4">
+                                <div className="flex items-center justify-between">
+                                    <div className="flex items-center gap-2">
+                                        <Icon name="binary" className="w-4 h-4 text-cyanpulse" />
+                                        <h2 className="font-display font-semibold text-base text-white">
+                                            Zero-Knowledge Wire Inspector
+                                        </h2>
+                                    </div>
+                                    <span className="text-[11px] font-mono text-slate-400">
+                                        Server-Side View
+                                    </span>
+                                </div>
+
+                                {!selectedFileMeta ? (
+                                    <div className="rounded-xl bg-void/70 border border-white/5 p-6 text-center space-y-2">
+                                        <p className="text-xs font-mono text-slate-400">
+                                            Select any file from the repository to inspect its raw encrypted binary frame.
+                                        </p>
+                                    </div>
+                                ) : isLoadingBlob || !selectedBlobBytes ? (
+                                    <div className="rounded-xl bg-void/70 border border-white/5 p-6 text-center text-xs font-mono text-cyanpulse">
+                                        Reading encrypted binary frame...
+                                    </div>
+                                ) : (
+                                    <div className="space-y-4">
+                                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono bg-void/80 px-3 py-2 rounded-lg border border-white/5">
+                                            <span className="text-white truncate max-w-[220px]">
+                                                {selectedFileMeta.originalName}.enc
+                                            </span>
+                                            <span className="text-slate-400">
+                                                {selectedBlobBytes.byteLength} bytes total
+                                            </span>
+                                        </div>
+
+                                        {/* Color-Coded Hex Breakdown: [0..15 Salt][16..27 IV][28.. Ciphertext] */}
+                                        <div>
+                                            <div className="flex flex-wrap items-center gap-3 text-[10px] font-mono mb-2">
+                                                <span className="flex items-center gap-1 text-cyanpulse">
+                                                    <span className="w-2 h-2 rounded-sm bg-cyanpulse" /> Salt (0x00–0x0F)
+                                                </span>
+                                                <span className="flex items-center gap-1 text-violetiv">
+                                                    <span className="w-2 h-2 rounded-sm bg-violetiv" /> IV (0x10–0x1B)
+                                                </span>
+                                                <span className="flex items-center gap-1 text-emeraldvault">
+                                                    <span className="w-2 h-2 rounded-sm bg-emeraldvault" /> GCM Ciphertext + Tag
+                                                </span>
+                                            </div>
+
+                                            <div className="rounded-xl bg-void border border-white/10 p-3 font-mono text-[11px] leading-relaxed grid grid-cols-8 sm:grid-cols-12 gap-1 select-all">
+                                                {bytesToHexArray(selectedBlobBytes, 84).map((hex, idx) => {
+                                                    let cls = 'text-emeraldvault bg-emeraldvault/10';
+                                                    if (idx < 16) cls = 'text-cyanpulse bg-cyanpulse/15 font-semibold';
+                                                    else if (idx < 28) cls = 'text-violetiv bg-violetiv/15 font-semibold';
+                                                    return (
+                                                        <span
+                                                            key={idx}
+                                                            className={`px-1 py-0.5 rounded text-center ${cls}`}
+                                                        >
+                                                            {hex}
+                                                        </span>
+                                                    );
+                                                })}
+                                            </div>
+                                        </div>
+
+                                        {/* Base64 Opaque Payload Preview */}
+                                        <div>
+                                            <div className="text-[11px] font-mono text-slate-400 mb-1">
+                                                Opaque Base64 Wire Payload (What Storage Sees):
+                                            </div>
+                                            <div className="rounded-lg bg-void/90 border border-white/5 p-2.5 font-mono text-[11px] text-slate-400 break-all">
+                                                {bytesToBase64Snippet(selectedBlobBytes, 108)}…
+                                            </div>
+                                        </div>
+
+                                        {/* Cryptographic Proof Actions */}
+                                        <div className="grid grid-cols-2 gap-2 pt-1">
+                                            <button
+                                                onClick={() => handleDownloadRawCiphertext(selectedFileMeta)}
+                                                className="px-3 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-mono text-slate-200 flex items-center justify-center gap-1.5 transition"
+                                            >
+                                                <Icon name="download" className="w-3.5 h-3.5 text-cyanpulse" />
+                                                Export .enc Blob
+                                            </button>
+                                            <button
+                                                onClick={handleRunWrongKeyTest}
+                                                className="px-3 py-2 rounded-xl bg-amberalert/10 hover:bg-amberalert/20 border border-amberalert/30 text-xs font-mono text-amberalert flex items-center justify-center gap-1.5 transition"
+                                            >
+                                                <Icon name="alert" className="w-3.5 h-3.5" />
+                                                Test Wrong-Key GCM
+                                            </button>
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
+
+                            {/* Live Cryptographic Audit Telemetry */}
+                            <div className="glass-panel rounded-2xl p-5 flex flex-col">
+                                <div className="flex items-center justify-between mb-3">
+                                    <div className="flex items-center gap-2">
+                                        <Icon name="terminal" className="w-4 h-4 text-emeraldvault" />
+                                        <h2 className="font-display font-semibold text-base text-white">
+                                            Cryptographic Audit Stream
+                                        </h2>
+                                    </div>
+                                    <span className="text-[10px] font-mono uppercase px-2 py-0.5 rounded bg-emeraldvault/10 text-emeraldvault border border-emeraldvault/25">
+                                        Live WebCrypto
+                                    </span>
+                                </div>
+
+                                <div className="rounded-xl bg-void border border-white/10 p-3 h-64 overflow-y-auto space-y-2 font-mono text-[11px]">
+                                    {auditLogs.length === 0 ? (
+                                        <div className="text-slate-500 text-center py-8">
+                                            Awaiting cryptographic operations...
+                                        </div>
+                                    ) : (
+                                        auditLogs.map((log) => (
+                                            <div key={log.id} className="border-b border-white/5 pb-1.5 last:border-none">
+                                                <div className="flex items-center justify-between text-[10px] text-slate-500">
+                                                    <span className="text-cyanpulse font-semibold">[{log.stage}]</span>
+                                                    <span>{log.timestamp}</span>
+                                                </div>
+                                                <div className="text-slate-200 mt-0.5 leading-snug">{log.message}</div>
+                                                {log.metrics && (
+                                                    <div className="text-emeraldvault text-[10px] mt-0.5">{log.metrics}</div>
+                                                )}
+                                            </div>
+                                        ))
+                                    )}
+                                </div>
+                            </div>
+                        </div>
+                    </main>
+
+                    {/* IN-MEMORY DECRYPTED PREVIEW MODAL */}
+                    {previewModal && (
+                        <div
+                            className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4"
+                            onClick={closePreviewModal}
+                        >
+                            <div
+                                className="glass-panel-bright rounded-2xl max-w-3xl w-full max-h-[88vh] flex flex-col overflow-hidden shadow-panel"
+                                onClick={(e) => e.stopPropagation()}
+                            >
+                                <div className="px-5 py-4 border-b border-white/10 flex items-center justify-between gap-3">
+                                    <div className="min-w-0">
+                                        <div className="flex items-center gap-2">
+                                            <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-emeraldvault/15 text-emeraldvault border border-emeraldvault/30">
+                                                GCM TAG VERIFIED ({previewModal.durationMs}ms)
+                                            </span>
+                                            <h3 className="font-display font-semibold text-white truncate">
+                                                {previewModal.file.originalName}
+                                            </h3>
+                                        </div>
+                                        <p className="text-[11px] font-mono text-slate-400 mt-0.5">
+                                            Decrypted strictly in volatile browser RAM ({formatBytes(previewModal.byteLength)}) — never written to server
+                                        </p>
+                                    </div>
+                                    <button
+                                        onClick={closePreviewModal}
+                                        className="p-2 rounded-lg bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white transition"
+                                    >
+                                        <Icon name="close" className="w-4 h-4" />
+                                    </button>
+                                </div>
+
+                                <div className="p-5 overflow-auto flex-1 bg-void/90">
+                                    {previewModal.category === 'text' && (
+                                        <pre className="font-mono text-xs text-slate-200 whitespace-pre-wrap leading-relaxed">
+                                            {previewModal.textContent}
+                                        </pre>
+                                    )}
+                                    {previewModal.category === 'image' && previewModal.objectUrl && (
+                                        <div className="flex items-center justify-center">
+                                            <img
+                                                src={previewModal.objectUrl}
+                                                alt={previewModal.file.originalName}
+                                                className="max-h-[60vh] rounded-lg border border-white/10"
+                                            />
+                                        </div>
+                                    )}
+                                    {previewModal.category === 'pdf' && previewModal.objectUrl && (
+                                        <iframe
+                                            src={previewModal.objectUrl}
+                                            title={previewModal.file.originalName}
+                                            className="w-full h-[60vh] rounded-lg border border-white/10"
+                                        />
+                                    )}
+                                    {previewModal.category === 'binary' && (
+                                        <div className="text-center py-10 space-y-3">
+                                            <div className="w-12 h-12 rounded-xl bg-emeraldvault/15 text-emeraldvault flex items-center justify-center mx-auto">
+                                                <Icon name="check" className="w-6 h-6" />
+                                            </div>
+                                            <div className="text-sm font-medium text-white">
+                                                Binary Artifact Verified & Decrypted in Memory
+                                            </div>
+                                            <p className="text-xs text-slate-400 max-w-md mx-auto">
+                                                Inline rendering is disabled for arbitrary binary formats. Download the verified plaintext file directly to your device.
+                                            </p>
+                                        </div>
+                                    )}
+                                </div>
+
+                                <div className="px-5 py-3.5 border-t border-white/10 flex items-center justify-end gap-2.5 bg-obsidian">
+                                    <button
+                                        onClick={closePreviewModal}
+                                        className="px-4 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-xs font-mono text-slate-300 transition"
+                                    >
+                                        Purge RAM & Close
+                                    </button>
+                                    <button
+                                        onClick={() => handleDownloadDecrypted(previewModal.file)}
+                                        className="px-4 py-2 rounded-xl bg-emeraldvault text-void font-mono font-semibold text-xs flex items-center gap-1.5 hover:bg-emeraldvault/90 transition"
+                                    >
+                                        <Icon name="download" className="w-3.5 h-3.5" />
+                                        Save Decrypted File
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
